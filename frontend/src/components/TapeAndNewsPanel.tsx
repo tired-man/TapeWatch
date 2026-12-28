@@ -1,6 +1,9 @@
 import { useState } from "react";
 import { Newspaper, Zap } from "lucide-react";
 import { getUpDownColors, useTapeStore } from "../store/useTapeStore";
+import type { UnifiedTick } from "../types";
+
+const EMPTY_TICKS: UnifiedTick[] = [];
 
 interface Props {
   symbol: string;
@@ -8,7 +11,7 @@ interface Props {
 
 export function TapeAndNewsPanel({ symbol }: Props) {
   const [tab, setTab] = useState<"TAPE" | "NEWS">("TAPE");
-  const ticks = useTapeStore((s) => s.tapes[symbol] || []);
+  const ticks = useTapeStore((s) => s.tapes[symbol]) ?? EMPTY_TICKS;
   const profile = useTapeStore((s) => s.watchlist[symbol]?.profile);
   const news = useTapeStore((s) => s.news);
   const colorScheme = useTapeStore((s) => s.colorScheme);
