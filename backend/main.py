@@ -16,6 +16,7 @@ from pydantic import BaseModel
 
 from backend.adapters.base import BaseMarketAdapter
 from backend.adapters.crypto_binance import BinanceCryptoAdapter
+from backend.adapters.lhb_service import LHBService
 from backend.adapters.multi_market_quote import MultiMarketQuoteAdapter
 from backend.adapters.news_feed import FlashNewsAdapter
 from backend.adapters.replay_mock import MockMarketSimulator, TapeRecorder
@@ -321,6 +322,19 @@ async def get_recent_tape(symbol: str) -> dict[str, Any]:
 @app.get("/api/alerts/history")
 async def list_alerts(limit: int = 80, tier: str | None = None, symbol: str | None = None) -> list[dict[str, Any]]:
     return [a.model_dump() for a in runtime.store.list_alerts(limit=limit, tier=tier, symbol=symbol)]
+
+
+lhb_service = LHBService()
+
+
+@app.get("/api/lhb")
+async def get_lhb(limit: int = 40, symbol: str | None = None) -> list[dict[str, Any]]:
+    return await lhb_service.get_lhb_list(limit=limit, symbol=symbol)
+
+
+@app.get("/api/lhb/seats")
+async def get_lhb_seats(code: str, trade_date: str) -> dict[str, Any]:
+    return await lhb_service.get_lhb_seats(code=code, trade_date=trade_date)
 
 
 @app.get("/api/news")

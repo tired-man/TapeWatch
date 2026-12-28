@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
-import { Bell, Plus, Send, Settings2, ShieldAlert, Sliders, Sparkles, Trash2 } from "lucide-react";
+import { Bell, Flame, Plus, Send, Settings2, ShieldAlert, Sliders, Sparkles, Trash2 } from "lucide-react";
 import { getUpDownColors, useTapeStore } from "../store/useTapeStore";
 import type { AlertTier, NotifierConfig } from "../types";
+import { LhbPanel } from "./LhbPanel";
 
 export function WorkspaceTabs() {
   const {
@@ -22,7 +23,7 @@ export function WorkspaceTabs() {
   } = useTapeStore();
 
   const colors = getUpDownColors(colorScheme);
-  const [tab, setTab] = useState<"ALERTS" | "PORTFOLIO" | "RULES" | "NOTIFIERS">("ALERTS");
+  const [tab, setTab] = useState<"ALERTS" | "LHB" | "PORTFOLIO" | "RULES" | "NOTIFIERS">("ALERTS");
   const [tierFilter, setTierFilter] = useState<"ALL" | "P0" | "P1" | "P2">("ALL");
 
   // Add Position form state
@@ -136,6 +137,14 @@ export function WorkspaceTabs() {
             <Bell className="w-3.5 h-3.5" /> 异动归因 ({alerts.length})
           </button>
           <button
+            onClick={() => setTab("LHB")}
+            className={`flex items-center gap-1 px-2 py-1 rounded whitespace-nowrap transition ${
+              tab === "LHB" ? "bg-amber-500/20 text-amber-300 font-medium" : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <Flame className="w-3.5 h-3.5" /> 龙虎榜
+          </button>
+          <button
             onClick={() => setTab("PORTFOLIO")}
             className={`flex items-center gap-1 px-2 py-1 rounded whitespace-nowrap transition ${
               tab === "PORTFOLIO" ? "bg-sky-500/20 text-sky-300 font-medium" : "text-slate-400 hover:text-slate-200"
@@ -189,6 +198,7 @@ export function WorkspaceTabs() {
 
       {/* Tab Body */}
       <div className="flex-1 overflow-y-auto p-2 space-y-2 text-xs">
+        {tab === "LHB" && <LhbPanel />}
         {tab === "ALERTS" && (
           filteredAlerts.length === 0 ? (
             <div className="text-center text-slate-500 py-8">

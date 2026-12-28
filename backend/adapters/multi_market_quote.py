@@ -375,17 +375,47 @@ class MultiMarketQuoteAdapter(BaseMarketAdapter):
                 ),
             )
 
+    @staticmethod
+    def _aggregate_yearly(monthly_bars: list[UnifiedKline]) -> list[UnifiedKline]:
+        by_year: dict[int, list[UnifiedKline]] = {}
+        for b in monthly_bars:
+            yr = datetime.fromtimestamp(b.open_time, tz=TZ_SHANGHAI).year
+            by_year.setdefault(yr, []).append(b)
+        yearly: list[UnifiedKline] = []
+        for yr in sorted(by_year.keys()):
+            grp = by_year[yr]
+            vol = sum(x.volume for x in grp)
+            turnover = sum(x.turnover for x in grp)
+            yearly.append(
+                UnifiedKline(
+                    symbol=grp[0].symbol,
+                    market=grp[0].market,
+                    interval="1Y",
+                    open_time=int(datetime(yr, 1, 1, tzinfo=TZ_SHANGHAI).timestamp()),
+                    open=grp[0].open,
+                    high=max(x.high for x in grp),
+                    low=min(x.low for x in grp),
+                    close=grp[-1].close,
+                    volume=round(vol, 4),
+                    turnover=round(turnover, 2),
+                    vwap=round(sum((x.high + x.low + x.close) / 3.0 for x in grp) / len(grp), 4),
+                    is_closed=True,
+                )
+            )
+        return yearly
+
     async def fetch_historical_klines(
         self,
         symbol: str,
         interval: str = "5m",
-        limit: int = 80,
+        limit: int = 120,
     ) -> list[UnifiedKline]:
-        """Fetch real historical K-lines with 25-second cache so charts are immediately populated."""
+        """Fetch real historical K-lines (1m/5m/15m/1h/1d/1w/1M/1Y) with caching."""
         cache_key = (symbol, interval)
         now = time.time()
+        ttl = 120.0 if interval in ("1d", "1w", "1M", "1Y") else 25.0
         cached = self._kline_cache.get(cache_key)
-        if cached and now - cached[0] < 25.0:
+        if cached and now - cached[0] < ttl:
             return cached[1][-limit:]
 
         client = await self._get_client()
@@ -393,12 +423,22 @@ class MultiMarketQuoteAdapter(BaseMarketAdapter):
 
         if symbol.startswith("CRYPTO:"):
             inst_id = self._to_okx_inst(symbol)
-            bar_map = {"1m": "1m", "5m": "5m", "15m": "15m", "1h": "1H"}
+            bar_map = {
+                "1m": "1m",
+                "5m": "5m",
+                "15m": "15m",
+                "1h": "1H",
+                "1d": "1D",
+                "1w": "1W",
+                "1M": "1M",
+                "1Y": "1M",
+            }
             okx_bar = bar_map.get(interval, "5m")
+            fetch_lim = 100 if interval == "1Y" else min(limit, 100)
             try:
                 r = await client.get(
                     "https://www.okx.com/api/v5/market/candles",
-                    params={"instId": inst_id, "bar": okx_bar, "limit": str(min(limit, 100))},
+                    params={"instId": inst_id, "bar": okx_bar, "limit": str(fetch_lim)},
                 )
                 raw_bars = r.json().get("data") or []
                 cum_pv = 0.0
@@ -413,7 +453,7 @@ class MultiMarketQuoteAdapter(BaseMarketAdapter):
                         UnifiedKline(
                             symbol=symbol,
                             market=MarketType.CRYPTO,
-                            interval=interval,  # type: ignore[arg-type]
+                            interval="1M" if interval == "1Y" else interval,  # type: ignore[arg-type]
                             open_time=ts,
                             open=o,
                             high=h,
@@ -425,56 +465,102 @@ class MultiMarketQuoteAdapter(BaseMarketAdapter):
                             is_closed=True,
                         )
                     )
+                if interval == "1Y" and bars:
+                    bars = self._aggregate_yearly(bars)
             except Exception as exc:
                 logger.debug("OKX kline fetch failed for %s: %s", symbol, exc)
         else:
             mapped = self._to_tencent_code(symbol)
             if mapped:
                 t_code, market = mapped
-                iv_map = {"1m": "m1", "5m": "m5", "15m": "m15", "1h": "m60"}
-                t_iv = iv_map.get(interval, "m5")
                 tz = TZ_NEW_YORK if market == MarketType.US_STOCK else TZ_SHANGHAI
-                try:
-                    r = await client.get(
-                        "https://ifzq.gtimg.cn/appstock/app/kline/mkline",
-                        params={"param": f"{t_code},{t_iv},,{min(limit, 100)}"},
-                    )
-                    data = r.json().get("data", {}).get(t_code, {})
-                    raw_bars = data.get(t_iv) or []
-                    cum_pv = 0.0
-                    cum_v = 0.0
-                    for row in raw_bars:
-                        if len(row) < 6:
-                            continue
-                        dt_str = str(row[0])
-                        try:
-                            dt = datetime.strptime(dt_str[:12], "%Y%m%d%H%M").replace(tzinfo=tz)
-                            ts = int(dt.timestamp())
-                        except ValueError:
-                            continue
-                        # Tencent mkline format: [time, open, close, high, low, volume]
-                        o, c, h, l, v = float(row[1]), float(row[2]), float(row[3]), float(row[4]), float(row[5])
-                        typ = (h + l + c) / 3.0
-                        cum_pv += typ * max(v, 1.0)
-                        cum_v += max(v, 1.0)
-                        bars.append(
-                            UnifiedKline(
-                                symbol=symbol,
-                                market=market,
-                                interval=interval,  # type: ignore[arg-type]
-                                open_time=ts,
-                                open=o,
-                                high=h,
-                                low=l,
-                                close=c,
-                                volume=v,
-                                turnover=round(c * v, 2),
-                                vwap=round(cum_pv / cum_v, 4),
-                                is_closed=True,
-                            )
+                if interval in ("1d", "1w", "1M", "1Y"):
+                    fq_map = {"1d": "day", "1w": "week", "1M": "month", "1Y": "month"}
+                    fq_iv = fq_map[interval]
+                    req_cnt = 180 if interval == "1Y" else min(limit, 160)
+                    try:
+                        r = await client.get(
+                            "https://ifzq.gtimg.cn/appstock/app/fqkline/get",
+                            params={"param": f"{t_code},{fq_iv},,,{req_cnt},qfq"},
                         )
-                except Exception as exc:
-                    logger.debug("Tencent kline fetch failed for %s: %s", symbol, exc)
+                        data = r.json().get("data", {}).get(t_code, {})
+                        raw_bars = data.get(f"qfq{fq_iv}") or data.get(fq_iv) or []
+                        cum_pv = 0.0
+                        cum_v = 0.0
+                        for row in raw_bars:
+                            if len(row) < 6:
+                                continue
+                            try:
+                                dt = datetime.strptime(str(row[0])[:10], "%Y-%m-%d").replace(tzinfo=tz)
+                                ts = int(dt.timestamp())
+                            except ValueError:
+                                continue
+                            o, c, h, l, v = float(row[1]), float(row[2]), float(row[3]), float(row[4]), float(row[5])
+                            typ = (h + l + c) / 3.0
+                            cum_pv += typ * max(v, 1.0)
+                            cum_v += max(v, 1.0)
+                            bars.append(
+                                UnifiedKline(
+                                    symbol=symbol,
+                                    market=market,
+                                    interval="1M" if interval == "1Y" else interval,  # type: ignore[arg-type]
+                                    open_time=ts,
+                                    open=o,
+                                    high=h,
+                                    low=l,
+                                    close=c,
+                                    volume=v,
+                                    turnover=round(c * v, 2),
+                                    vwap=round(cum_pv / cum_v, 4),
+                                    is_closed=True,
+                                )
+                            )
+                        if interval == "1Y" and bars:
+                            bars = self._aggregate_yearly(bars)
+                    except Exception as exc:
+                        logger.debug("Tencent fqkline fetch failed for %s: %s", symbol, exc)
+                else:
+                    iv_map = {"1m": "m1", "5m": "m5", "15m": "m15", "1h": "m60"}
+                    t_iv = iv_map.get(interval, "m5")
+                    try:
+                        r = await client.get(
+                            "https://ifzq.gtimg.cn/appstock/app/kline/mkline",
+                            params={"param": f"{t_code},{t_iv},,{min(limit, 120)}"},
+                        )
+                        data = r.json().get("data", {}).get(t_code, {})
+                        raw_bars = data.get(t_iv) or []
+                        cum_pv = 0.0
+                        cum_v = 0.0
+                        for row in raw_bars:
+                            if len(row) < 6:
+                                continue
+                            try:
+                                dt = datetime.strptime(str(row[0])[:12], "%Y%m%d%H%M").replace(tzinfo=tz)
+                                ts = int(dt.timestamp())
+                            except ValueError:
+                                continue
+                            o, c, h, l, v = float(row[1]), float(row[2]), float(row[3]), float(row[4]), float(row[5])
+                            typ = (h + l + c) / 3.0
+                            cum_pv += typ * max(v, 1.0)
+                            cum_v += max(v, 1.0)
+                            bars.append(
+                                UnifiedKline(
+                                    symbol=symbol,
+                                    market=market,
+                                    interval=interval,  # type: ignore[arg-type]
+                                    open_time=ts,
+                                    open=o,
+                                    high=h,
+                                    low=l,
+                                    close=c,
+                                    volume=v,
+                                    turnover=round(c * v, 2),
+                                    vwap=round(cum_pv / cum_v, 4),
+                                    is_closed=True,
+                                )
+                            )
+                    except Exception as exc:
+                        logger.debug("Tencent mkline fetch failed for %s: %s", symbol, exc)
 
         if bars:
             self._kline_cache[cache_key] = (now, bars)

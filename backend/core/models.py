@@ -93,7 +93,7 @@ class UnifiedOrderBook(BaseModel):
 class UnifiedKline(BaseModel):
     symbol: str
     market: MarketType
-    interval: Literal["1m", "5m", "15m", "1h", "1d"] = "1m"
+    interval: Literal["1m", "5m", "15m", "1h", "1d", "1w", "1M", "1Y"] = "1m"
     open_time: int  # Unix seconds aligned to interval
     open: float
     high: float
