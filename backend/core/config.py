@@ -14,8 +14,8 @@ class Settings(BaseSettings):
     tapewatch_duckdb_path: str = "data/tapewatch_ticks.duckdb"
 
     enable_binance_ws: bool = False
-    enable_mock_simulator: bool = True
-    enable_multi_market_poll: bool = False
+    enable_mock_simulator: bool = False
+    enable_multi_market_poll: bool = True
 
     llm_api_base: str = "https://api.openai.com/v1"
     llm_api_key: str = ""

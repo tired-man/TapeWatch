@@ -121,18 +121,23 @@ class TapeWatchRuntime:
         self.alert_hub = AlertHub(self.bus, self.store, self.ai_engine, self.tech_engine)
 
         self.adapters: list[BaseMarketAdapter] = []
-        self.simulator: MockMarketSimulator | None = None
+        self.live_adapter: MultiMarketQuoteAdapter | None = None
+        # Always keep simulator instance available for on-demand scenario demo triggers
+        self.simulator: MockMarketSimulator | None = MockMarketSimulator(self.bus, profiles)
         if settings.enable_mock_simulator:
-            self.simulator = MockMarketSimulator(self.bus, profiles)
             self.adapters.append(self.simulator)
         if settings.enable_binance_ws:
             binance = BinanceCryptoAdapter(self.bus)
             binance.subscribe([p.symbol for p in profiles if p.market == MarketType.CRYPTO])
             self.adapters.append(binance)
         if settings.enable_multi_market_poll:
-            mm = MultiMarketQuoteAdapter(self.bus)
-            mm.subscribe([p.symbol for p in profiles if p.market != MarketType.CRYPTO])
-            self.adapters.append(mm)
+            self.live_adapter = MultiMarketQuoteAdapter(
+                self.bus,
+                poll_interval=2.0,
+                on_name_resolved=self._on_name_resolved,
+            )
+            self.live_adapter.subscribe([p.symbol for p in profiles])
+            self.adapters.append(self.live_adapter)
 
         # Wire event bus subscriptions
         self.bus.subscribe("tick", self._handle_tick)
@@ -141,7 +146,20 @@ class TapeWatchRuntime:
         self.bus.subscribe("alert_raw", self.alert_hub.on_raw_alert)
         self.bus.subscribe("alert", self._handle_alert)
 
+    def _on_name_resolved(self, symbol: str, real_name: str) -> None:
+        prof = self.profiles_map.get(symbol)
+        if not prof or not real_name:
+            return
+        raw_code = symbol.split(":", 1)[-1]
+        if prof.name in (symbol, raw_code) and prof.name != real_name:
+            prof.name = real_name
+            self.store.upsert_watchlist(prof)
+
     async def _handle_tick(self, topic: str, tick: UnifiedTick) -> None:
+        if self.simulator:
+            self.simulator._prices[tick.symbol] = tick.price
+            if tick.prev_close:
+                self.simulator._prev_closes[tick.symbol] = tick.prev_close
         self.recorder.record(topic, tick)
         await self.tape_engine.on_tick(topic, tick)
         tech_snap = await self.tech_engine.on_tick(topic, tick)
@@ -256,13 +274,20 @@ async def upsert_watchlist(profile: MarketRuleProfile) -> MarketRuleProfile:
     runtime.tape_engine.set_profile(saved)
     if runtime.simulator:
         runtime.simulator.register_profile(saved)
-    return saved
+    if runtime.live_adapter:
+        runtime.live_adapter.subscribe([saved.symbol])
+        await runtime.live_adapter.fetch_now([saved.symbol])
+        # Give event bus a moment to process the freshly fetched tick & auto-resolved name
+        await asyncio.sleep(0.08)
+    return runtime.profiles_map.get(saved.symbol, saved)
 
 
 @app.delete("/api/watchlist/{symbol:path}")
 async def delete_watchlist(symbol: str) -> dict[str, bool]:
     ok = runtime.store.delete_watchlist(symbol)
     runtime.profiles_map.pop(symbol, None)
+    if runtime.live_adapter:
+        runtime.live_adapter.unsubscribe([symbol])
     return {"deleted": ok}
 
 
