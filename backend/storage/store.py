@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import json
 import logging
-import sqlite3
 from pathlib import Path
 from typing import Any
+
+try:
+    import sqlite3  # type: ignore
+except ImportError:
+    sqlite3 = None  # type: ignore
 
 from backend.core.models import (
     AlertEvent,
@@ -98,28 +102,51 @@ DEFAULT_WATCHLIST: list[MarketRuleProfile] = [
 
 
 class TapeWatchStore:
-    """SQLite persistence for config/watchlist/positions/rules/alerts + DuckDB for tick/kline archive."""
+    """SQLite + DuckDB storage with automatic pure-Python memory/JSON fallback for slim Cloud Run runtimes."""
 
     def __init__(self, sqlite_path: str = "data/tapewatch.db", duckdb_path: str = "data/tapewatch_ticks.duckdb") -> None:
         self.sqlite_path = sqlite_path
         self.duckdb_path = duckdb_path
-        Path(sqlite_path).parent.mkdir(parents=True, exist_ok=True)
-        Path(duckdb_path).parent.mkdir(parents=True, exist_ok=True)
-
-        self._conn = sqlite3.connect(sqlite_path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._init_sqlite()
-
+        self._conn = None
         self._duck = None
+
+        # Pure-Python fallback collections (used when libsqlite3 is absent)
+        self._mem_watchlist: dict[str, MarketRuleProfile] = {}
+        self._mem_positions: dict[str, PositionItem] = {}
+        self._mem_rules: dict[str, WatchRule] = {}
+        self._mem_alerts: list[AlertEvent] = []
+        self._mem_notifier: NotifierConfig = NotifierConfig()
+
+        try:
+            Path(sqlite_path).parent.mkdir(parents=True, exist_ok=True)
+            if sqlite3 is not None:
+                self._conn = sqlite3.connect(sqlite_path, check_same_thread=False)
+                self._conn.row_factory = sqlite3.Row
+                self._init_sqlite()
+            else:
+                logger.info("sqlite3 module unavailable; using in-memory store")
+                self._seed_defaults()
+        except Exception as exc:
+            logger.warning("SQLite init failed (%s); falling back to in-memory store", exc)
+            self._conn = None
+            self._seed_defaults()
+
         try:
             import duckdb  # type: ignore
 
+            Path(duckdb_path).parent.mkdir(parents=True, exist_ok=True)
             self._duck = duckdb.connect(duckdb_path)
             self._init_duckdb()
-        except Exception as exc:
-            logger.warning("DuckDB unavailable (%s); falling back to memory-only tick history", exc)
+        except Exception:
+            self._duck = None
+
+    def _seed_defaults(self) -> None:
+        if not self.list_watchlist():
+            for item in DEFAULT_WATCHLIST:
+                self.upsert_watchlist(item)
 
     def _init_sqlite(self) -> None:
+        assert self._conn is not None
         cur = self._conn.cursor()
         cur.executescript(
             """
@@ -152,9 +179,7 @@ class TapeWatchStore:
             """
         )
         self._conn.commit()
-        if not self.list_watchlist():
-            for item in DEFAULT_WATCHLIST:
-                self.upsert_watchlist(item)
+        self._seed_defaults()
 
     def _init_duckdb(self) -> None:
         if not self._duck:
@@ -186,14 +211,21 @@ class TapeWatchStore:
 
     # --- Watchlist ---
     def list_watchlist(self) -> list[MarketRuleProfile]:
+        if self._conn is None:
+            return sorted(self._mem_watchlist.values(), key=lambda x: x.symbol)
         rows = self._conn.execute("SELECT payload FROM watchlist ORDER BY symbol").fetchall()
         return [MarketRuleProfile.model_validate_json(r["payload"]) for r in rows]
 
     def get_profile(self, symbol: str) -> MarketRuleProfile | None:
+        if self._conn is None:
+            return self._mem_watchlist.get(symbol)
         row = self._conn.execute("SELECT payload FROM watchlist WHERE symbol = ?", (symbol,)).fetchone()
         return MarketRuleProfile.model_validate_json(row["payload"]) if row else None
 
     def upsert_watchlist(self, profile: MarketRuleProfile) -> MarketRuleProfile:
+        if self._conn is None:
+            self._mem_watchlist[profile.symbol] = profile
+            return profile
         self._conn.execute(
             "INSERT OR REPLACE INTO watchlist (symbol, payload) VALUES (?, ?)",
             (profile.symbol, profile.model_dump_json()),
@@ -202,16 +234,23 @@ class TapeWatchStore:
         return profile
 
     def delete_watchlist(self, symbol: str) -> bool:
+        if self._conn is None:
+            return self._mem_watchlist.pop(symbol, None) is not None
         cur = self._conn.execute("DELETE FROM watchlist WHERE symbol = ?", (symbol,))
         self._conn.commit()
         return cur.rowcount > 0
 
     # --- Positions ---
     def list_positions(self) -> list[PositionItem]:
+        if self._conn is None:
+            return sorted(self._mem_positions.values(), key=lambda x: x.symbol)
         rows = self._conn.execute("SELECT payload FROM positions ORDER BY symbol").fetchall()
         return [PositionItem.model_validate_json(r["payload"]) for r in rows]
 
     def upsert_position(self, pos: PositionItem) -> PositionItem:
+        if self._conn is None:
+            self._mem_positions[pos.id] = pos
+            return pos
         self._conn.execute(
             "INSERT OR REPLACE INTO positions (id, symbol, payload) VALUES (?, ?, ?)",
             (pos.id, pos.symbol, pos.model_dump_json()),
@@ -220,16 +259,23 @@ class TapeWatchStore:
         return pos
 
     def delete_position(self, pos_id: str) -> bool:
+        if self._conn is None:
+            return self._mem_positions.pop(pos_id, None) is not None
         cur = self._conn.execute("DELETE FROM positions WHERE id = ?", (pos_id,))
         self._conn.commit()
         return cur.rowcount > 0
 
     # --- Rules ---
     def list_rules(self) -> list[WatchRule]:
+        if self._conn is None:
+            return sorted(self._mem_rules.values(), key=lambda x: x.symbol)
         rows = self._conn.execute("SELECT payload FROM rules ORDER BY symbol").fetchall()
         return [WatchRule.model_validate_json(r["payload"]) for r in rows]
 
     def upsert_rule(self, rule: WatchRule) -> WatchRule:
+        if self._conn is None:
+            self._mem_rules[rule.id] = rule
+            return rule
         self._conn.execute(
             "INSERT OR REPLACE INTO rules (id, symbol, payload) VALUES (?, ?, ?)",
             (rule.id, rule.symbol, rule.model_dump_json()),
@@ -238,12 +284,18 @@ class TapeWatchStore:
         return rule
 
     def delete_rule(self, rule_id: str) -> bool:
+        if self._conn is None:
+            return self._mem_rules.pop(rule_id, None) is not None
         cur = self._conn.execute("DELETE FROM rules WHERE id = ?", (rule_id,))
         self._conn.commit()
         return cur.rowcount > 0
 
     # --- Alerts ---
     def save_alert(self, alert: AlertEvent) -> None:
+        if self._conn is None:
+            self._mem_alerts.insert(0, alert)
+            del self._mem_alerts[300:]
+            return
         self._conn.execute(
             "INSERT OR REPLACE INTO alerts (id, symbol, tier, timestamp, payload) VALUES (?, ?, ?, ?, ?)",
             (alert.id, alert.symbol, alert.tier.value, alert.timestamp, alert.model_dump_json()),
@@ -251,6 +303,13 @@ class TapeWatchStore:
         self._conn.commit()
 
     def list_alerts(self, limit: int = 100, tier: str | None = None, symbol: str | None = None) -> list[AlertEvent]:
+        if self._conn is None:
+            res = self._mem_alerts
+            if tier:
+                res = [a for a in res if a.tier.value == tier]
+            if symbol:
+                res = [a for a in res if a.symbol == symbol]
+            return res[:limit]
         clauses: list[str] = []
         params: list[Any] = []
         if tier:
@@ -269,12 +328,17 @@ class TapeWatchStore:
 
     # --- Notifier Config ---
     def get_notifier_config(self) -> NotifierConfig:
+        if self._conn is None:
+            return self._mem_notifier
         row = self._conn.execute("SELECT value FROM settings WHERE key = 'notifier_config'").fetchone()
         if not row:
             return NotifierConfig()
         return NotifierConfig.model_validate_json(row["value"])
 
     def save_notifier_config(self, cfg: NotifierConfig) -> NotifierConfig:
+        if self._conn is None:
+            self._mem_notifier = cfg
+            return cfg
         self._conn.execute(
             "INSERT OR REPLACE INTO settings (key, value) VALUES ('notifier_config', ?)",
             (cfg.model_dump_json(),),
@@ -316,6 +380,7 @@ class TapeWatchStore:
             pass
 
     def close(self) -> None:
-        self._conn.close()
-        if self._duck:
+        if self._conn is not None:
+            self._conn.close()
+        if self._duck is not None:
             self._duck.close()

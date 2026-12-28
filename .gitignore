@@ -4,6 +4,7 @@ __pycache__/
 *$py.class
 .venv/
 venv/
+vendor/
 *.egg-info/
 .pytest_cache/
 

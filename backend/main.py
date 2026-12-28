@@ -5,10 +5,13 @@ import json
 import logging
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from backend.adapters.base import BaseMarketAdapter
@@ -389,3 +392,29 @@ async def websocket_stream(ws: WebSocket) -> None:
         runtime.ws_manager.disconnect(ws)
     except Exception:
         runtime.ws_manager.disconnect(ws)
+
+
+# Serve built React frontend (for Cloud Run / single-service production mode)
+_FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+if _FRONTEND_DIST.is_dir():
+    _assets_dir = _FRONTEND_DIST / "assets"
+    if _assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(_assets_dir)), name="assets")
+
+    @app.get("/")
+    async def serve_root() -> FileResponse:
+        return FileResponse(str(_FRONTEND_DIST / "index.html"))
+
+    @app.get("/overlay")
+    async def serve_overlay() -> FileResponse:
+        return FileResponse(str(_FRONTEND_DIST / "index.html"))
+
+
+if __name__ == "__main__":
+    import os
+    import uvicorn
+
+    port = int(os.environ.get("PORT", "8080"))
+    uvicorn.run("backend.main:app", host="0.0.0.0", port=port)
+
+

@@ -75,13 +75,13 @@ SIMULATED_NEWS_TEMPLATES: list[dict[str, Any]] = [
 class TapeRecorder:
     """Records live ticks & orderbooks to local JSONL for offline replay."""
 
-    def __init__(self, output_dir: str = "recordings") -> None:
+    def __init__(self, output_dir: str = "/tmp/recordings") -> None:
         self.output_dir = Path(output_dir)
-        self.output_dir.mkdir(parents=True, exist_ok=True)
         self._active_file: Path | None = None
         self._fp: Any = None
 
     def start(self, name: str | None = None) -> str:
+        self.output_dir.mkdir(parents=True, exist_ok=True)
         fname = name or f"tape_{int(time.time())}.jsonl"
         self._active_file = self.output_dir / fname
         self._fp = self._active_file.open("a", encoding="utf-8")
