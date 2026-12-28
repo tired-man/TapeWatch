@@ -14,7 +14,9 @@ export function WorkspaceTabs() {
     portfolio,
     rules,
     notifierConfig,
+    quickPositionSymbol,
     setSelectedSymbol,
+    openAddPositionFor,
     addPosition,
     deletePosition,
     addRule,
@@ -29,11 +31,31 @@ export function WorkspaceTabs() {
 
   // Add Position form state
   const [showPosForm, setShowPosForm] = useState(false);
+  const [posSymbol, setPosSymbol] = useState(selectedSymbol);
   const [posDir, setPosDir] = useState<"LONG" | "SHORT">("LONG");
   const [posAvg, setPosAvg] = useState("");
   const [posQty, setPosQty] = useState("100");
   const [posLev, setPosLev] = useState("1");
   const [posStop, setPosStop] = useState("");
+
+  // Sync posSymbol when user clicks quick 建仓 button on watchlist
+  useEffect(() => {
+    if (quickPositionSymbol) {
+      setTab("PORTFOLIO");
+      setShowPosForm(true);
+      setPosSymbol(quickPositionSymbol);
+      const px = watchlist[quickPositionSymbol]?.tick?.price;
+      if (px && px > 0) setPosAvg(px.toFixed(2));
+      openAddPositionFor(null);
+    }
+  }, [quickPositionSymbol, watchlist, openAddPositionFor]);
+
+  // Keep posSymbol defaulted to selectedSymbol when form is closed
+  useEffect(() => {
+    if (!showPosForm && selectedSymbol) {
+      setPosSymbol(selectedSymbol);
+    }
+  }, [selectedSymbol, showPosForm]);
 
   // Add Rule form state
   const [ruleType, setRuleType] = useState<"PRICE_ABOVE" | "PRICE_BELOW">("PRICE_ABOVE");
@@ -61,17 +83,18 @@ export function WorkspaceTabs() {
   }, [notifierConfig]);
 
   const selectedEntry = watchlist[selectedSymbol];
+  const posEntry = watchlist[posSymbol] || selectedEntry;
   const filteredAlerts = alerts.filter((a) => tierFilter === "ALL" || a.tier === tierFilter);
 
   const handleCreatePosition = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedEntry) return;
-    const avg = Number(posAvg || selectedEntry.tick?.price || 0);
+    if (!posEntry) return;
+    const avg = Number(posAvg || posEntry.tick?.price || 0);
     const qty = Number(posQty || 0);
     if (avg <= 0 || qty <= 0) return;
     const ok = await addPosition({
-      symbol: selectedEntry.profile.symbol,
-      market: selectedEntry.profile.market,
+      symbol: posEntry.profile.symbol,
+      market: posEntry.profile.market,
       direction: posDir,
       avg_price: avg,
       quantity: qty,
@@ -274,9 +297,24 @@ export function WorkspaceTabs() {
                 onSubmit={handleCreatePosition}
                 className="p-2.5 rounded-lg bg-slate-950 border border-sky-500/40 space-y-2"
               >
-                <div className="text-[11px] text-sky-300 font-medium">
-                  为当前选中标的添加持仓：<span className="font-mono">{selectedSymbol}</span>
-                  {selectedEntry?.tick?.price ? ` (现价 ${selectedEntry.tick.price})` : ""}
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="text-sky-300 font-medium shrink-0">选择建仓标的：</span>
+                  <select
+                    value={posSymbol}
+                    onChange={(e) => {
+                      const sym = e.target.value;
+                      setPosSymbol(sym);
+                      const px = watchlist[sym]?.tick?.price;
+                      if (px && px > 0) setPosAvg(px.toFixed(2));
+                    }}
+                    className="flex-1 px-2 py-1 rounded bg-slate-900 border border-slate-700 text-slate-100 font-mono text-[11px]"
+                  >
+                    {Object.values(watchlist).map((w) => (
+                      <option key={w.profile.symbol} value={w.profile.symbol}>
+                        {w.profile.name} ({w.profile.symbol}) {w.tick?.price ? `现价 ${w.tick.price.toFixed(2)}` : ""}
+                      </option>
+                    ))}
+                  </select>
                 </div>
                 <div className="grid grid-cols-5 gap-1.5">
                   <select
@@ -292,7 +330,7 @@ export function WorkspaceTabs() {
                     step="any"
                     value={posAvg}
                     onChange={(e) => setPosAvg(e.target.value)}
-                    placeholder={`成本价(${selectedEntry?.tick?.price ?? ""})`}
+                    placeholder={`成本价(${posEntry?.tick?.price ?? ""})`}
                     className="px-2 py-1 rounded bg-slate-900 border border-slate-700 text-slate-100 font-mono text-[11px]"
                     required
                   />

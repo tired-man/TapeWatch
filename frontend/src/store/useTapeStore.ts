@@ -43,8 +43,10 @@ interface TapeState {
   rules: WatchRule[];
   notifierConfig: NotifierConfig | null;
   latestPulseAlert: AlertEvent | null;
+  quickPositionSymbol: string | null;
 
   setSelectedSymbol: (symbol: string) => void;
+  openAddPositionFor: (symbol: string | null) => void;
   setMarketFilter: (filter: string) => void;
   toggleColorScheme: () => void;
   toggleSound: () => void;
@@ -116,8 +118,14 @@ export const useTapeStore = create<TapeState>((set, get) => ({
   rules: [],
   notifierConfig: null,
   latestPulseAlert: null,
+  quickPositionSymbol: null,
 
   setSelectedSymbol: (symbol) => set({ selectedSymbol: symbol }),
+  openAddPositionFor: (symbol) =>
+    set((s) => ({
+      quickPositionSymbol: symbol,
+      selectedSymbol: symbol || s.selectedSymbol,
+    })),
   setMarketFilter: (filter) => set({ marketFilter: filter }),
   toggleColorScheme: () => set((s) => ({ colorScheme: s.colorScheme === "CN" ? "GLOBAL" : "CN" })),
   toggleSound: () => set((s) => ({ soundEnabled: !s.soundEnabled })),

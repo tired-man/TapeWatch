@@ -441,23 +441,23 @@ export function KlineChart({ symbol }: Props) {
 
       {/* Synchronized Sub-Chart (VOL / MACD / RSI / KDJ) */}
       <div className="flex-[3] min-h-[75px] border-t border-slate-800/70 relative">
-        <div className="absolute top-0.5 left-2 z-10 text-[10px] font-mono text-slate-400 pointer-events-none">
-          {subInd === "VOL" && "VOL 成交量"}
+        <div className="absolute top-0.5 left-2 z-10 text-[10px] font-mono text-slate-400 pointer-events-none flex items-center gap-2">
+          {subInd === "VOL" && <span>VOL 成交量 · 放量突破确认资金真伪，缩量回踩看承接</span>}
           {subInd === "MACD" && (
             <span>
-              MACD(12,26,9) <span className="text-yellow-400">DIF</span> <span className="text-sky-400">DEA</span>
+              MACD(12,26,9) <span className="text-yellow-400">DIF</span> <span className="text-sky-400">DEA</span> · 金叉动能转多，死叉转空，柱长看力度
             </span>
           )}
           {subInd === "RSI" && (
             <span>
               <span className="text-yellow-400">RSI6</span> <span className="text-sky-400">RSI12</span>{" "}
-              <span className="text-purple-400">RSI24</span>
+              <span className="text-purple-400">RSI24</span> · &gt;80超买警惕回撤，&lt;20超卖关注反弹
             </span>
           )}
           {subInd === "KDJ" && (
             <span>
               KDJ(9,3,3) <span className="text-yellow-400">K</span> <span className="text-sky-400">D</span>{" "}
-              <span className="text-purple-400">J</span>
+              <span className="text-purple-400">J</span> · 低位金叉抄底，高位死叉止盈，J&gt;100极度超买
             </span>
           )}
         </div>

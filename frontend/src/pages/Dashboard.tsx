@@ -43,6 +43,7 @@ export function Dashboard() {
     watchlist,
     portfolio,
     setSelectedSymbol,
+    openAddPositionFor,
     setMarketFilter,
     toggleColorScheme,
     toggleSound,
@@ -339,6 +340,16 @@ export function Dashboard() {
                         />
                       </div>
                     </div>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openAddPositionFor(profile.symbol);
+                      }}
+                      className="opacity-0 group-hover:opacity-100 px-1.5 py-0.5 rounded bg-sky-500/20 hover:bg-sky-500/35 text-sky-300 text-[10px] transition"
+                      title="将该股加入持仓风控"
+                    >
+                      建仓
+                    </button>
                     <button
                       onClick={(e) => {
                         e.stopPropagation();
