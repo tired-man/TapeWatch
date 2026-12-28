@@ -2,13 +2,30 @@ import { create } from "zustand";
 import type {
   AlertEvent,
   ColorScheme,
+  MarketType,
+  NotifierConfig,
   PortfolioSummary,
+  PositionItem,
   TechnicalSnapshot,
   UnifiedNews,
   UnifiedOrderBook,
   UnifiedTick,
   WatchlistEntry,
+  WatchRule,
 } from "../types";
+
+const CUSTOM_WL_STORAGE_KEY = "tapewatch_custom_watchlist_v1";
+
+interface CustomProfileInput {
+  symbol: string;
+  name: string;
+  market: MarketType;
+  currency: string;
+  tick_size: number;
+  price_limit_pct?: number | null;
+  large_order_threshold: number;
+  sector?: string;
+}
 
 interface TapeState {
   connected: boolean;
@@ -23,6 +40,8 @@ interface TapeState {
   alerts: AlertEvent[];
   news: UnifiedNews[];
   portfolio: PortfolioSummary | null;
+  rules: WatchRule[];
+  notifierConfig: NotifierConfig | null;
   latestPulseAlert: AlertEvent | null;
 
   setSelectedSymbol: (symbol: string) => void;
@@ -30,19 +49,18 @@ interface TapeState {
   toggleColorScheme: () => void;
   toggleSound: () => void;
   connectWS: () => void;
-  refreshWatchlist: () => Promise<void>;
-  addWatchlistItem: (profile: {
-    symbol: string;
-    name: string;
-    market: string;
-    currency: string;
-    tick_size: number;
-    price_limit_pct?: number | null;
-    large_order_threshold: number;
-    sector?: string;
-  }) => Promise<boolean>;
+  refreshWatchlist: () => Promise<Record<string, WatchlistEntry>>;
+  addWatchlistItem: (profile: CustomProfileInput) => Promise<{ ok: boolean; hasQuote: boolean }>;
   removeWatchlistItem: (symbol: string) => Promise<void>;
   refreshPortfolio: () => Promise<void>;
+  addPosition: (pos: Omit<PositionItem, "id"> & { id?: string }) => Promise<boolean>;
+  deletePosition: (posId: string) => Promise<void>;
+  refreshRules: () => Promise<void>;
+  addRule: (rule: Omit<WatchRule, "id"> & { id?: string }) => Promise<boolean>;
+  deleteRule: (ruleId: string) => Promise<void>;
+  loadNotifiers: () => Promise<void>;
+  saveNotifiers: (cfg: NotifierConfig) => Promise<boolean>;
+  testNotifiers: () => Promise<Record<string, unknown> | null>;
   triggerScenario: (scenario: string, symbol?: string) => Promise<void>;
   clearPulseAlert: () => void;
 }
@@ -51,6 +69,23 @@ let wsInstance: WebSocket | null = null;
 let reconnectTimer: number | null = null;
 let pendingTicks: Record<string, { tick: UnifiedTick; tech?: TechnicalSnapshot }> = {};
 let rafScheduled = false;
+
+function readSavedCustomWatchlist(): CustomProfileInput[] {
+  try {
+    const raw = localStorage.getItem(CUSTOM_WL_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeSavedCustomWatchlist(items: CustomProfileInput[]) {
+  try {
+    localStorage.setItem(CUSTOM_WL_STORAGE_KEY, JSON.stringify(items));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 function speakAlert(alert: AlertEvent) {
   if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
@@ -78,6 +113,8 @@ export const useTapeStore = create<TapeState>((set, get) => ({
   alerts: [],
   news: [],
   portfolio: null,
+  rules: [],
+  notifierConfig: null,
   latestPulseAlert: null,
 
   setSelectedSymbol: (symbol) => set({ selectedSymbol: symbol }),
@@ -96,10 +133,12 @@ export const useTapeStore = create<TapeState>((set, get) => ({
           wlMap[entry.profile.symbol] = entry;
         }
         set({ watchlist: wlMap });
+        return wlMap;
       }
     } catch {
       // Ignore network error
     }
+    return get().watchlist;
   },
 
   addWatchlistItem: async (profile) => {
@@ -108,14 +147,22 @@ export const useTapeStore = create<TapeState>((set, get) => ({
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(profile),
     });
-    if (!res.ok) return false;
-    await get().refreshWatchlist();
+    if (!res.ok) return { ok: false, hasQuote: false };
+    const wlMap = await get().refreshWatchlist();
+    const entry = wlMap[profile.symbol];
+    const hasQuote = Boolean(entry?.tick && entry.tick.price > 0);
+    if (hasQuote) {
+      const saved = readSavedCustomWatchlist().filter((x) => x.symbol !== profile.symbol);
+      saved.push({ ...profile, name: entry.profile.name });
+      writeSavedCustomWatchlist(saved);
+    }
     set({ selectedSymbol: profile.symbol });
-    return true;
+    return { ok: true, hasQuote };
   },
 
   removeWatchlistItem: async (symbol) => {
     await fetch(`/api/watchlist/${encodeURIComponent(symbol)}`, { method: "DELETE" });
+    writeSavedCustomWatchlist(readSavedCustomWatchlist().filter((x) => x.symbol !== symbol));
     set((state) => {
       const next = { ...state.watchlist };
       delete next[symbol];
@@ -135,6 +182,82 @@ export const useTapeStore = create<TapeState>((set, get) => ({
     } catch {
       // Ignore network error
     }
+  },
+
+  addPosition: async (pos) => {
+    const res = await fetch("/api/portfolio", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(pos),
+    });
+    if (!res.ok) return false;
+    await get().refreshPortfolio();
+    return true;
+  },
+
+  deletePosition: async (posId) => {
+    await fetch(`/api/portfolio/${encodeURIComponent(posId)}`, { method: "DELETE" });
+    await get().refreshPortfolio();
+  },
+
+  refreshRules: async () => {
+    try {
+      const res = await fetch("/api/rules");
+      if (res.ok) {
+        const rules: WatchRule[] = await res.json();
+        set({ rules });
+      }
+    } catch {
+      // Ignore
+    }
+  },
+
+  addRule: async (rule) => {
+    const res = await fetch("/api/rules", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(rule),
+    });
+    if (!res.ok) return false;
+    await get().refreshRules();
+    return true;
+  },
+
+  deleteRule: async (ruleId) => {
+    await fetch(`/api/rules/${encodeURIComponent(ruleId)}`, { method: "DELETE" });
+    await get().refreshRules();
+  },
+
+  loadNotifiers: async () => {
+    try {
+      const res = await fetch("/api/notifiers");
+      if (res.ok) {
+        set({ notifierConfig: await res.json() });
+      }
+    } catch {
+      // Ignore
+    }
+  },
+
+  saveNotifiers: async (cfg) => {
+    const res = await fetch("/api/notifiers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(cfg),
+    });
+    if (!res.ok) return false;
+    set({ notifierConfig: await res.json() });
+    return true;
+  },
+
+  testNotifiers: async () => {
+    try {
+      const res = await fetch("/api/notifiers/test", { method: "POST" });
+      if (res.ok) return await res.json();
+    } catch {
+      // Ignore
+    }
+    return null;
   },
 
   triggerScenario: async (scenario: string, symbol?: string) => {
@@ -161,6 +284,8 @@ export const useTapeStore = create<TapeState>((set, get) => ({
         window.clearTimeout(reconnectTimer);
         reconnectTimer = null;
       }
+      get().refreshRules();
+      get().loadNotifiers();
     };
 
     ws.onclose = () => {
@@ -184,6 +309,19 @@ export const useTapeStore = create<TapeState>((set, get) => ({
             news: msg.news || [],
             portfolio: msg.portfolio || null,
           });
+          // Restore any custom watchlist items saved in browser localStorage if server cold-started
+          const savedCustom = readSavedCustomWatchlist().filter((item) => !wlMap[item.symbol]);
+          if (savedCustom.length > 0) {
+            Promise.all(
+              savedCustom.map((item) =>
+                fetch("/api/watchlist", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify(item),
+                })
+              )
+            ).then(() => get().refreshWatchlist());
+          }
         } else if (msg.type === "tick") {
           const tick: UnifiedTick = msg.data;
           const tech: TechnicalSnapshot | undefined = msg.tech;
@@ -233,7 +371,10 @@ export const useTapeStore = create<TapeState>((set, get) => ({
           get().refreshPortfolio();
         } else if (msg.type === "news") {
           const item: UnifiedNews = msg.data;
-          set((state) => ({ news: [item, ...state.news].slice(0, 80) }));
+          set((state) => {
+            if (state.news.some((n) => n.id === item.id)) return state;
+            return { news: [item, ...state.news].slice(0, 80) };
+          });
         }
       } catch {
         // Ignore malformed frame

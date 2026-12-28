@@ -20,7 +20,7 @@ export function KlineChart({ symbol }: Props) {
   const candleRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const vwapRef = useRef<ISeriesApi<"Line"> | null>(null);
 
-  const [interval, setIntervalStr] = useState<"1m" | "5m" | "15m" | "1h">("1m");
+  const [interval, setIntervalStr] = useState<"1m" | "5m" | "15m" | "1h">("5m");
   const colorScheme = useTapeStore((s) => s.colorScheme);
   const entry = useTapeStore((s) => s.watchlist[symbol]);
   const alerts = useTapeStore((s) => s.alerts);
@@ -91,9 +91,10 @@ export function KlineChart({ symbol }: Props) {
   // Fetch klines when symbol or interval changes
   useEffect(() => {
     let active = true;
+    let fitted = false;
     const load = async () => {
       try {
-        const res = await fetch(`/api/klines/${encodeURIComponent(symbol)}?interval=${interval}&limit=120`);
+        const res = await fetch(`/api/klines/${encodeURIComponent(symbol)}?interval=${interval}&limit=100`);
         if (!res.ok || !active) return;
         const bars: UnifiedKline[] = await res.json();
         if (!candleRef.current || !vwapRef.current) return;
@@ -115,12 +116,16 @@ export function KlineChart({ symbol }: Props) {
               value: b.vwap as number,
             }))
         );
+        if (!fitted && bars.length > 0) {
+          chartRef.current?.timeScale().fitContent();
+          fitted = true;
+        }
       } catch {
         // Ignore fetch errors
       }
     };
     load();
-    const timer = window.setInterval(load, 2500);
+    const timer = window.setInterval(load, 4000);
     return () => {
       active = false;
       window.clearInterval(timer);

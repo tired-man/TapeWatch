@@ -17,6 +17,7 @@ from pydantic import BaseModel
 from backend.adapters.base import BaseMarketAdapter
 from backend.adapters.crypto_binance import BinanceCryptoAdapter
 from backend.adapters.multi_market_quote import MultiMarketQuoteAdapter
+from backend.adapters.news_feed import FlashNewsAdapter
 from backend.adapters.replay_mock import MockMarketSimulator, TapeRecorder
 from backend.core.bus import AsyncEventBus
 from backend.core.config import settings
@@ -80,7 +81,7 @@ class TapeWatchRuntime:
         profiles = self.store.list_watchlist()
         self.profiles_map: dict[str, MarketRuleProfile] = {p.symbol: p for p in profiles}
 
-        # Seed a default demo position if empty so portfolio risk panel is immediately populated
+        # Seed default demo positions if empty so portfolio risk panel is immediately populated
         if not self.store.list_positions():
             self.store.upsert_position(
                 PositionItem(
@@ -88,13 +89,13 @@ class TapeWatchRuntime:
                     symbol="CRYPTO:BTCUSDT",
                     market=MarketType.CRYPTO,
                     direction="LONG",
-                    avg_price=97_800.0,
+                    avg_price=48_200.0,
                     quantity=0.5,
                     leverage=3.0,
-                    stop_loss=96_500.0,
-                    take_profit=102_000.0,
+                    stop_loss=46_800.0,
+                    take_profit=52_000.0,
                     trailing_atr_mult=2.5,
-                    notes="趋势突破底仓（示范持仓）",
+                    notes="趋势突破底仓（示范持仓，可自由删除或新增）",
                 )
             )
             self.store.upsert_position(
@@ -103,12 +104,12 @@ class TapeWatchRuntime:
                     symbol="US:NVDA",
                     market=MarketType.US_STOCK,
                     direction="LONG",
-                    avg_price=144.2,
+                    avg_price=140.5,
                     quantity=100,
                     leverage=1.0,
-                    stop_loss=140.0,
-                    take_profit=158.0,
-                    notes="AI算力业绩预期（示范持仓）",
+                    stop_loss=135.0,
+                    take_profit=155.0,
+                    notes="AI算力业绩预期（示范持仓，可自由删除或新增）",
                 )
             )
 
@@ -138,6 +139,7 @@ class TapeWatchRuntime:
             )
             self.live_adapter.subscribe([p.symbol for p in profiles])
             self.adapters.append(self.live_adapter)
+            self.adapters.append(FlashNewsAdapter(self.bus, poll_interval=25.0))
 
         # Wire event bus subscriptions
         self.bus.subscribe("tick", self._handle_tick)
@@ -292,9 +294,17 @@ async def delete_watchlist(symbol: str) -> dict[str, bool]:
 
 
 @app.get("/api/klines/{symbol:path}")
-async def get_klines(symbol: str, interval: str = "1m", limit: int = 120) -> list[dict[str, Any]]:
-    bars = runtime.tech_engine.get_klines(symbol, interval=interval, limit=limit)
-    return [b.model_dump() for b in bars]
+async def get_klines(symbol: str, interval: str = "5m", limit: int = 100) -> list[dict[str, Any]]:
+    merged: dict[int, dict[str, Any]] = {}
+    if runtime.live_adapter:
+        hist = await runtime.live_adapter.fetch_historical_klines(symbol, interval=interval, limit=limit)
+        for b in hist:
+            merged[b.open_time] = b.model_dump()
+    live_bars = runtime.tech_engine.get_klines(symbol, interval=interval, limit=limit)
+    for b in live_bars:
+        merged[b.open_time] = b.model_dump()
+    ordered = [merged[k] for k in sorted(merged.keys())][-limit:]
+    return ordered
 
 
 @app.get("/api/tape/{symbol:path}")

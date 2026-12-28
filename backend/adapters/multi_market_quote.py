@@ -4,7 +4,9 @@ import asyncio
 import logging
 import re
 import time
+from datetime import datetime
 from typing import Callable
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -14,19 +16,22 @@ from backend.core.models import (
     MarketType,
     OrderBookLevel,
     TradeSide,
+    UnifiedKline,
     UnifiedOrderBook,
     UnifiedTick,
 )
 
 logger = logging.getLogger(__name__)
+TZ_SHANGHAI = ZoneInfo("Asia/Shanghai")
+TZ_NEW_YORK = ZoneInfo("America/New_York")
 
 
 class MultiMarketQuoteAdapter(BaseMarketAdapter):
     """
-    Live real-time multi-market quote adapter (no API key required):
-      - CN_STOCK / HK_STOCK / US_STOCK: Tencent batch quote API (qt.gtimg.cn) with real price,
-        prev_close, Chinese stock name, limit-up/down prices, and 5-level orderbook.
-      - CRYPTO: OKX public ticker + 10-level orderbook API (www.okx.com).
+    Live real-time multi-market quote & historical K-line adapter (no API key required):
+      - CN_STOCK / HK_STOCK / US_STOCK: Tencent batch quote API (qt.gtimg.cn) + mkline historical K-lines
+      - CRYPTO: OKX public ticker, 10-level orderbook, and historical candles (www.okx.com)
+      - FUTURES: Sina domestic futures live quote + 5-level orderbook + open interest (hq.sinajs.cn)
     """
 
     name = "live_multi_market"
@@ -42,7 +47,9 @@ class MultiMarketQuoteAdapter(BaseMarketAdapter):
         self.on_name_resolved = on_name_resolved
         self._last_vol: dict[str, float] = {}
         self._last_price: dict[str, float] = {}
+        self._last_oi: dict[str, float] = {}
         self._client: httpx.AsyncClient | None = None
+        self._kline_cache: dict[tuple[str, str], tuple[float, list[UnifiedKline]]] = {}
 
     @staticmethod
     def _to_tencent_code(symbol: str) -> tuple[str, MarketType] | None:
@@ -73,6 +80,19 @@ class MultiMarketQuoteAdapter(BaseMarketAdapter):
                 return f"{raw[:-len(quote)]}-{quote}"
         return f"{raw}-USDT"
 
+    @staticmethod
+    def _to_sina_future(symbol: str) -> str | None:
+        if not symbol.startswith("FUT:"):
+            return None
+        raw = symbol.split(":", 1)[1].strip()
+        if "." in raw:
+            raw = raw.split(".", 1)[1]
+        # Extract commodity letters (e.g. rb2605 -> RB0 continuous main contract for reliable live quote)
+        m = re.match(r"^([A-Za-z]+)", raw)
+        if not m:
+            return None
+        return f"nf_{m.group(1).upper()}0"
+
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
             self._client = httpx.AsyncClient(
@@ -95,19 +115,22 @@ class MultiMarketQuoteAdapter(BaseMarketAdapter):
             if mapped:
                 tencent_map[mapped[0]] = (sym, mapped[1])
 
-        if tencent_map:
-            try:
-                await self._poll_tencent_batch(client, tencent_map)
-            except Exception as exc:
-                logger.warning("[%s] Tencent batch poll failed: %s", self.name, exc)
+        futures_map: dict[str, str] = {}
+        for sym in target_syms:
+            sina_code = self._to_sina_future(sym)
+            if sina_code:
+                futures_map[sina_code] = sym
 
-        # 2. OKX quotes + depth for Crypto
-        crypto_syms = [s for s in target_syms if s.startswith("CRYPTO:")]
-        if crypto_syms:
-            await asyncio.gather(
-                *(self._poll_okx_one(client, sym) for sym in crypto_syms),
-                return_exceptions=True,
-            )
+        tasks = []
+        if tencent_map:
+            tasks.append(self._poll_tencent_batch(client, tencent_map))
+        if futures_map:
+            tasks.append(self._poll_sina_futures_batch(client, futures_map))
+        for sym in target_syms:
+            if sym.startswith("CRYPTO:"):
+                tasks.append(self._poll_okx_one(client, sym))
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _run(self) -> None:
         self._connected = True
@@ -171,7 +194,6 @@ class MultiMarketQuoteAdapter(BaseMarketAdapter):
             )
             self.bus.publish_nowait("tick", tick)
 
-            # Parse 5-level orderbook (indices 9..28)
             bids: list[OrderBookLevel] = []
             asks: list[OrderBookLevel] = []
             for idx in range(5):
@@ -208,6 +230,99 @@ class MultiMarketQuoteAdapter(BaseMarketAdapter):
                         timestamp=now,
                         limit_up_price=limit_up,
                         limit_down_price=limit_down,
+                    ),
+                )
+
+    async def _poll_sina_futures_batch(
+        self,
+        client: httpx.AsyncClient,
+        futures_map: dict[str, str],
+    ) -> None:
+        codes = ",".join(futures_map.keys())
+        resp = await client.get(
+            f"https://hq.sinajs.cn/list={codes}",
+            headers={"Referer": "https://finance.sina.com.cn"},
+        )
+        resp.raise_for_status()
+        text = resp.content.decode("gbk", errors="ignore")
+        now = time.time()
+
+        for match in re.finditer(r'hq_str_([a-zA-Z0-9_]+)="([^"]*)"', text):
+            sina_code, payload = match.group(1), match.group(2)
+            symbol = futures_map.get(sina_code)
+            if not symbol or not payload:
+                continue
+            parts = payload.split(",")
+            if len(parts) < 16:
+                continue
+            try:
+                name = parts[0].strip()
+                price = float(parts[8]) if parts[8] else 0.0
+                prev_close = float(parts[10]) if parts[10] else price
+                if price <= 0:
+                    continue
+                oi = float(parts[13]) if parts[13] else 0.0
+                cum_vol = float(parts[14]) if parts[14] else 0.0
+            except ValueError:
+                continue
+
+            if name and self.on_name_resolved:
+                self.on_name_resolved(symbol, name)
+
+            prev_vol = self._last_vol.get(symbol)
+            delta_vol = max(cum_vol - prev_vol, 0.0) if prev_vol is not None else 0.0
+            self._last_vol[symbol] = cum_vol
+
+            prev_oi = self._last_oi.get(symbol, oi)
+            oi_delta = round(oi - prev_oi, 2)
+            self._last_oi[symbol] = oi
+
+            prev_px = self._last_price.get(symbol, prev_close)
+            side = TradeSide.BUY if price >= prev_px else TradeSide.SELL
+            self._last_price[symbol] = price
+            self._last_event_ts = now
+
+            vol = delta_vol if delta_vol > 0 else 1.0
+            tick = UnifiedTick(
+                symbol=symbol,
+                market=MarketType.FUTURES,
+                price=price,
+                volume=vol,
+                turnover=round(price * vol * 10.0, 2),
+                side=side,
+                timestamp=now,
+                prev_close=prev_close,
+                open_interest=oi,
+                oi_delta=oi_delta,
+            )
+            self.bus.publish_nowait("tick", tick)
+
+            bids: list[OrderBookLevel] = []
+            asks: list[OrderBookLevel] = []
+            if parts[6] and float(parts[6]) > 0:
+                bids.append(OrderBookLevel(price=float(parts[6]), volume=float(parts[11] or 0)))
+            if parts[7] and float(parts[7]) > 0:
+                asks.append(OrderBookLevel(price=float(parts[7]), volume=float(parts[12] or 0)))
+            if len(parts) >= 44:
+                for idx in range(4):
+                    bp = float(parts[28 + idx * 2] or 0)
+                    bv = float(parts[29 + idx * 2] or 0)
+                    if bp > 0:
+                        bids.append(OrderBookLevel(price=bp, volume=bv))
+                for idx in range(4):
+                    ap = float(parts[36 + idx * 2] or 0)
+                    av = float(parts[37 + idx * 2] or 0)
+                    if ap > 0:
+                        asks.append(OrderBookLevel(price=ap, volume=av))
+            if bids or asks:
+                self.bus.publish_nowait(
+                    "orderbook",
+                    UnifiedOrderBook(
+                        symbol=symbol,
+                        market=MarketType.FUTURES,
+                        bids=bids,
+                        asks=asks,
+                        timestamp=now,
                     ),
                 )
 
@@ -259,3 +374,108 @@ class MultiMarketQuoteAdapter(BaseMarketAdapter):
                     timestamp=now,
                 ),
             )
+
+    async def fetch_historical_klines(
+        self,
+        symbol: str,
+        interval: str = "5m",
+        limit: int = 80,
+    ) -> list[UnifiedKline]:
+        """Fetch real historical K-lines with 25-second cache so charts are immediately populated."""
+        cache_key = (symbol, interval)
+        now = time.time()
+        cached = self._kline_cache.get(cache_key)
+        if cached and now - cached[0] < 25.0:
+            return cached[1][-limit:]
+
+        client = await self._get_client()
+        bars: list[UnifiedKline] = []
+
+        if symbol.startswith("CRYPTO:"):
+            inst_id = self._to_okx_inst(symbol)
+            bar_map = {"1m": "1m", "5m": "5m", "15m": "15m", "1h": "1H"}
+            okx_bar = bar_map.get(interval, "5m")
+            try:
+                r = await client.get(
+                    "https://www.okx.com/api/v5/market/candles",
+                    params={"instId": inst_id, "bar": okx_bar, "limit": str(min(limit, 100))},
+                )
+                raw_bars = r.json().get("data") or []
+                cum_pv = 0.0
+                cum_v = 0.0
+                for row in reversed(raw_bars):
+                    ts = int(int(row[0]) / 1000)
+                    o, h, l, c, v = float(row[1]), float(row[2]), float(row[3]), float(row[4]), float(row[5])
+                    typ = (h + l + c) / 3.0
+                    cum_pv += typ * max(v, 1e-6)
+                    cum_v += max(v, 1e-6)
+                    bars.append(
+                        UnifiedKline(
+                            symbol=symbol,
+                            market=MarketType.CRYPTO,
+                            interval=interval,  # type: ignore[arg-type]
+                            open_time=ts,
+                            open=o,
+                            high=h,
+                            low=l,
+                            close=c,
+                            volume=v,
+                            turnover=round(c * v, 2),
+                            vwap=round(cum_pv / cum_v, 4),
+                            is_closed=True,
+                        )
+                    )
+            except Exception as exc:
+                logger.debug("OKX kline fetch failed for %s: %s", symbol, exc)
+        else:
+            mapped = self._to_tencent_code(symbol)
+            if mapped:
+                t_code, market = mapped
+                iv_map = {"1m": "m1", "5m": "m5", "15m": "m15", "1h": "m60"}
+                t_iv = iv_map.get(interval, "m5")
+                tz = TZ_NEW_YORK if market == MarketType.US_STOCK else TZ_SHANGHAI
+                try:
+                    r = await client.get(
+                        "https://ifzq.gtimg.cn/appstock/app/kline/mkline",
+                        params={"param": f"{t_code},{t_iv},,{min(limit, 100)}"},
+                    )
+                    data = r.json().get("data", {}).get(t_code, {})
+                    raw_bars = data.get(t_iv) or []
+                    cum_pv = 0.0
+                    cum_v = 0.0
+                    for row in raw_bars:
+                        if len(row) < 6:
+                            continue
+                        dt_str = str(row[0])
+                        try:
+                            dt = datetime.strptime(dt_str[:12], "%Y%m%d%H%M").replace(tzinfo=tz)
+                            ts = int(dt.timestamp())
+                        except ValueError:
+                            continue
+                        # Tencent mkline format: [time, open, close, high, low, volume]
+                        o, c, h, l, v = float(row[1]), float(row[2]), float(row[3]), float(row[4]), float(row[5])
+                        typ = (h + l + c) / 3.0
+                        cum_pv += typ * max(v, 1.0)
+                        cum_v += max(v, 1.0)
+                        bars.append(
+                            UnifiedKline(
+                                symbol=symbol,
+                                market=market,
+                                interval=interval,  # type: ignore[arg-type]
+                                open_time=ts,
+                                open=o,
+                                high=h,
+                                low=l,
+                                close=c,
+                                volume=v,
+                                turnover=round(c * v, 2),
+                                vwap=round(cum_pv / cum_v, 4),
+                                is_closed=True,
+                            )
+                        )
+                except Exception as exc:
+                    logger.debug("Tencent kline fetch failed for %s: %s", symbol, exc)
+
+        if bars:
+            self._kline_cache[cache_key] = (now, bars)
+        return bars[-limit:]

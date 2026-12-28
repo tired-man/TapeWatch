@@ -154,3 +154,29 @@ export interface PortfolioSummary {
   breach_count: number;
   items: PositionStatus[];
 }
+
+export interface WatchRule {
+  id: string;
+  symbol: string;
+  market: MarketType;
+  rule_type: "PRICE_ABOVE" | "PRICE_BELOW" | "LARGE_ORDER" | "RVOL_SPIKE" | "NEWS_KEYWORD";
+  threshold?: number | null;
+  keyword?: string | null;
+  tier: AlertTier;
+  enabled: boolean;
+  note: string;
+}
+
+export interface NotifierConfig {
+  telegram_enabled: boolean;
+  telegram_bot_token: string;
+  telegram_chat_id: string;
+  feishu_enabled: boolean;
+  feishu_webhook_url: string;
+  dingtalk_enabled: boolean;
+  dingtalk_webhook_url: string;
+  bark_enabled: boolean;
+  bark_url: string;
+  min_tier: AlertTier;
+}
+
