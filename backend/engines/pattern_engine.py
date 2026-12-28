@@ -21,6 +21,9 @@ class PatternSignal(BaseModel):
     confidence: float = 0.75
     open_time: int
     price: float
+    key_level: float | None = None  # 颈线/箱体沿/均线交叉等关键确认价位
+    invalid_level: float | None = None  # 形态失效防守价位
+    target_hint: str = ""  # 价位观察说明
     description: str
 
 
@@ -428,6 +431,29 @@ class PatternDetector:
                             description=f"双顶形态（顶1={l_high.high:.2f}, 顶2={r_high.high:.2f}）跌破颈线 {neck_lo:.2f}",
                         )
                     )
+
+        # Populate key price levels & price action guidance for every signal
+        bar_by_time = {b.open_time: b for b in bars}
+        for s in signals:
+            bar = bar_by_time.get(s.open_time)
+            if not bar:
+                continue
+            if s.direction == "BULLISH":
+                if s.key_level is None:
+                    s.key_level = round(bar.open if s.category == "CANDLESTICK" else bar.close, 2)
+                if s.invalid_level is None:
+                    s.invalid_level = round(bar.low * 0.995, 2)
+                if not s.target_hint:
+                    risk = max(s.price - s.invalid_level, s.price * 0.01)
+                    s.target_hint = f"站稳 {s.key_level:.2f} 上方看多，参考第一目标 {s.price + risk * 1.5:.2f}，跌破 {s.invalid_level:.2f} 形态失效"
+            elif s.direction == "BEARISH":
+                if s.key_level is None:
+                    s.key_level = round(bar.open if s.category == "CANDLESTICK" else bar.close, 2)
+                if s.invalid_level is None:
+                    s.invalid_level = round(bar.high * 1.005, 2)
+                if not s.target_hint:
+                    risk = max(s.invalid_level - s.price, s.price * 0.01)
+                    s.target_hint = f"受压于 {s.key_level:.2f} 下方偏空，参考下看 {max(0.01, s.price - risk * 1.5):.2f}，反抽突破 {s.invalid_level:.2f} 形态失效"
 
         # Deduplicate signals on the same bar+code, keep newest first
         dedup: dict[tuple[int, str], PatternSignal] = {}

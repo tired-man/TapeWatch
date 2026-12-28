@@ -21,6 +21,8 @@ from backend.core.models import (
     WatchRule,
 )
 
+from backend.storage.firestore_kv import FirestoreKVClient, create_firestore_kv_from_env
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_WATCHLIST: list[MarketRuleProfile] = [
@@ -109,27 +111,32 @@ class TapeWatchStore:
         self.duckdb_path = duckdb_path
         self._conn = None
         self._duck = None
+        self._fs: FirestoreKVClient | None = create_firestore_kv_from_env()
 
-        # Pure-Python fallback collections (used when libsqlite3 is absent)
+        # Pure-Python fallback collections (backed by Firestore when FIRESTORE_PROJECT_ID is set)
         self._mem_watchlist: dict[str, MarketRuleProfile] = {}
         self._mem_positions: dict[str, PositionItem] = {}
         self._mem_rules: dict[str, WatchRule] = {}
         self._mem_alerts: list[AlertEvent] = []
         self._mem_notifier: NotifierConfig = NotifierConfig()
 
-        try:
-            Path(sqlite_path).parent.mkdir(parents=True, exist_ok=True)
-            if sqlite3 is not None:
-                self._conn = sqlite3.connect(sqlite_path, check_same_thread=False)
-                self._conn.row_factory = sqlite3.Row
-                self._init_sqlite()
-            else:
-                logger.info("sqlite3 module unavailable; using in-memory store")
+        if self._fs is not None:
+            logger.info("Using Firestore persistence (%s/%s)", self._fs.project_id, self._fs.database_id)
+            self._load_from_firestore()
+        else:
+            try:
+                Path(sqlite_path).parent.mkdir(parents=True, exist_ok=True)
+                if sqlite3 is not None:
+                    self._conn = sqlite3.connect(sqlite_path, check_same_thread=False)
+                    self._conn.row_factory = sqlite3.Row
+                    self._init_sqlite()
+                else:
+                    logger.info("sqlite3 module unavailable; using in-memory store")
+                    self._seed_defaults()
+            except Exception as exc:
+                logger.warning("SQLite init failed (%s); falling back to in-memory store", exc)
+                self._conn = None
                 self._seed_defaults()
-        except Exception as exc:
-            logger.warning("SQLite init failed (%s); falling back to in-memory store", exc)
-            self._conn = None
-            self._seed_defaults()
 
         try:
             import duckdb  # type: ignore
@@ -139,6 +146,46 @@ class TapeWatchStore:
             self._init_duckdb()
         except Exception:
             self._duck = None
+
+    def _load_from_firestore(self) -> None:
+        if not self._fs:
+            return
+        wl = self._fs.get_json("watchlist")
+        if isinstance(wl, list) and len(wl) > 0:
+            for item in wl:
+                p = MarketRuleProfile.model_validate(item)
+                self._mem_watchlist[p.symbol] = p
+        else:
+            self._seed_defaults()
+            self._sync_fs("watchlist")
+
+        pos = self._fs.get_json("positions")
+        if isinstance(pos, list):
+            for item in pos:
+                p = PositionItem.model_validate(item)
+                self._mem_positions[p.id] = p
+
+        rules = self._fs.get_json("rules")
+        if isinstance(rules, list):
+            for item in rules:
+                r = WatchRule.model_validate(item)
+                self._mem_rules[r.id] = r
+
+        ncfg = self._fs.get_json("notifier_config")
+        if isinstance(ncfg, dict):
+            self._mem_notifier = NotifierConfig.model_validate(ncfg)
+
+    def _sync_fs(self, key: str) -> None:
+        if not self._fs:
+            return
+        if key == "watchlist":
+            self._fs.set_json("watchlist", [p.model_dump() for p in self._mem_watchlist.values()])
+        elif key == "positions":
+            self._fs.set_json("positions", [p.model_dump() for p in self._mem_positions.values()])
+        elif key == "rules":
+            self._fs.set_json("rules", [r.model_dump() for r in self._mem_rules.values()])
+        elif key == "notifier_config":
+            self._fs.set_json("notifier_config", self._mem_notifier.model_dump())
 
     def _seed_defaults(self) -> None:
         if not self.list_watchlist():
@@ -225,6 +272,7 @@ class TapeWatchStore:
     def upsert_watchlist(self, profile: MarketRuleProfile) -> MarketRuleProfile:
         if self._conn is None:
             self._mem_watchlist[profile.symbol] = profile
+            self._sync_fs("watchlist")
             return profile
         self._conn.execute(
             "INSERT OR REPLACE INTO watchlist (symbol, payload) VALUES (?, ?)",
@@ -235,7 +283,10 @@ class TapeWatchStore:
 
     def delete_watchlist(self, symbol: str) -> bool:
         if self._conn is None:
-            return self._mem_watchlist.pop(symbol, None) is not None
+            ok = self._mem_watchlist.pop(symbol, None) is not None
+            if ok:
+                self._sync_fs("watchlist")
+            return ok
         cur = self._conn.execute("DELETE FROM watchlist WHERE symbol = ?", (symbol,))
         self._conn.commit()
         return cur.rowcount > 0
@@ -250,6 +301,7 @@ class TapeWatchStore:
     def upsert_position(self, pos: PositionItem) -> PositionItem:
         if self._conn is None:
             self._mem_positions[pos.id] = pos
+            self._sync_fs("positions")
             return pos
         self._conn.execute(
             "INSERT OR REPLACE INTO positions (id, symbol, payload) VALUES (?, ?, ?)",
@@ -260,7 +312,10 @@ class TapeWatchStore:
 
     def delete_position(self, pos_id: str) -> bool:
         if self._conn is None:
-            return self._mem_positions.pop(pos_id, None) is not None
+            ok = self._mem_positions.pop(pos_id, None) is not None
+            if ok:
+                self._sync_fs("positions")
+            return ok
         cur = self._conn.execute("DELETE FROM positions WHERE id = ?", (pos_id,))
         self._conn.commit()
         return cur.rowcount > 0
@@ -275,6 +330,7 @@ class TapeWatchStore:
     def upsert_rule(self, rule: WatchRule) -> WatchRule:
         if self._conn is None:
             self._mem_rules[rule.id] = rule
+            self._sync_fs("rules")
             return rule
         self._conn.execute(
             "INSERT OR REPLACE INTO rules (id, symbol, payload) VALUES (?, ?, ?)",
@@ -285,7 +341,10 @@ class TapeWatchStore:
 
     def delete_rule(self, rule_id: str) -> bool:
         if self._conn is None:
-            return self._mem_rules.pop(rule_id, None) is not None
+            ok = self._mem_rules.pop(rule_id, None) is not None
+            if ok:
+                self._sync_fs("rules")
+            return ok
         cur = self._conn.execute("DELETE FROM rules WHERE id = ?", (rule_id,))
         self._conn.commit()
         return cur.rowcount > 0
@@ -338,6 +397,7 @@ class TapeWatchStore:
     def save_notifier_config(self, cfg: NotifierConfig) -> NotifierConfig:
         if self._conn is None:
             self._mem_notifier = cfg
+            self._sync_fs("notifier_config")
             return cfg
         self._conn.execute(
             "INSERT OR REPLACE INTO settings (key, value) VALUES ('notifier_config', ?)",
