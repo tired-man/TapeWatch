@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# Data & local DB
+data/
+*.db
+*.sqlite
+*.sqlite3
+*.duckdb
+*.duckdb.wal
+recordings/
+
+# Node & Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Tauri / Rust
+src-tauri/target/
+
+# Env & IDE
+.env
+.DS_Store
+.vscode/
+.idea/
