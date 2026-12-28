@@ -30,6 +30,18 @@ interface TapeState {
   toggleColorScheme: () => void;
   toggleSound: () => void;
   connectWS: () => void;
+  refreshWatchlist: () => Promise<void>;
+  addWatchlistItem: (profile: {
+    symbol: string;
+    name: string;
+    market: string;
+    currency: string;
+    tick_size: number;
+    price_limit_pct?: number | null;
+    large_order_threshold: number;
+    sector?: string;
+  }) => Promise<boolean>;
+  removeWatchlistItem: (symbol: string) => Promise<void>;
   refreshPortfolio: () => Promise<void>;
   triggerScenario: (scenario: string, symbol?: string) => Promise<void>;
   clearPulseAlert: () => void;
@@ -73,6 +85,45 @@ export const useTapeStore = create<TapeState>((set, get) => ({
   toggleColorScheme: () => set((s) => ({ colorScheme: s.colorScheme === "CN" ? "GLOBAL" : "CN" })),
   toggleSound: () => set((s) => ({ soundEnabled: !s.soundEnabled })),
   clearPulseAlert: () => set({ latestPulseAlert: null }),
+
+  refreshWatchlist: async () => {
+    try {
+      const res = await fetch("/api/watchlist");
+      if (res.ok) {
+        const list: WatchlistEntry[] = await res.json();
+        const wlMap: Record<string, WatchlistEntry> = {};
+        for (const entry of list) {
+          wlMap[entry.profile.symbol] = entry;
+        }
+        set({ watchlist: wlMap });
+      }
+    } catch {
+      // Ignore network error
+    }
+  },
+
+  addWatchlistItem: async (profile) => {
+    const res = await fetch("/api/watchlist", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(profile),
+    });
+    if (!res.ok) return false;
+    await get().refreshWatchlist();
+    set({ selectedSymbol: profile.symbol });
+    return true;
+  },
+
+  removeWatchlistItem: async (symbol) => {
+    await fetch(`/api/watchlist/${encodeURIComponent(symbol)}`, { method: "DELETE" });
+    set((state) => {
+      const next = { ...state.watchlist };
+      delete next[symbol];
+      const nextSelected =
+        state.selectedSymbol === symbol ? Object.keys(next)[0] || "" : state.selectedSymbol;
+      return { watchlist: next, selectedSymbol: nextSelected };
+    });
+  },
 
   refreshPortfolio: async () => {
     try {

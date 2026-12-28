@@ -4,8 +4,10 @@ import {
   Bell,
   ExternalLink,
   Flame,
+  Plus,
   ShieldAlert,
   Sparkles,
+  Trash2,
   Volume2,
   VolumeX,
   Wifi,
@@ -40,11 +42,53 @@ export function Dashboard() {
     toggleColorScheme,
     toggleSound,
     triggerScenario,
+    addWatchlistItem,
+    removeWatchlistItem,
   } = useTapeStore();
 
   const [bottomTab, setBottomTab] = useState<"ALERTS" | "PORTFOLIO">("ALERTS");
   const [tierFilter, setTierFilter] = useState<"ALL" | "P0" | "P1" | "P2">("ALL");
+  const [showAddForm, setShowAddForm] = useState(false);
+  const [newMarket, setNewMarket] = useState<"CN_STOCK" | "US_STOCK" | "HK_STOCK" | "CRYPTO" | "FUTURES">("CN_STOCK");
+  const [newCode, setNewCode] = useState("");
+  const [newName, setNewName] = useState("");
+  const [adding, setAdding] = useState(false);
   const colors = getUpDownColors(colorScheme);
+
+  const MARKET_DEFAULTS = {
+    CN_STOCK: { prefix: "CN:", currency: "CNY", tick: 0.01, limit: 0.1, threshold: 2_000_000, placeholder: "如 601318" },
+    US_STOCK: { prefix: "US:", currency: "USD", tick: 0.01, limit: null, threshold: 500_000, placeholder: "如 AAPL" },
+    HK_STOCK: { prefix: "HK:", currency: "HKD", tick: 0.1, limit: null, threshold: 1_500_000, placeholder: "如 09988" },
+    CRYPTO: { prefix: "CRYPTO:", currency: "USDT", tick: 0.01, limit: null, threshold: 200_000, placeholder: "如 SOLUSDT" },
+    FUTURES: { prefix: "FUT:", currency: "CNY", tick: 1.0, limit: 0.07, threshold: 800_000, placeholder: "如 SHFE.au2606" },
+  } as const;
+
+  const handleAddWatchlist = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = newCode.trim().toUpperCase();
+    if (!raw || adding) return;
+    const meta = MARKET_DEFAULTS[newMarket];
+    const symbol = raw.includes(":") ? raw : `${meta.prefix}${raw}`;
+    setAdding(true);
+    try {
+      const ok = await addWatchlistItem({
+        symbol,
+        name: newName.trim() || raw,
+        market: newMarket,
+        currency: meta.currency,
+        tick_size: meta.tick,
+        price_limit_pct: meta.limit,
+        large_order_threshold: meta.threshold,
+      });
+      if (ok) {
+        setNewCode("");
+        setNewName("");
+        setShowAddForm(false);
+      }
+    } finally {
+      setAdding(false);
+    }
+  };
 
   const entries = Object.values(watchlist).filter(
     (e) => marketFilter === "ALL" || e.profile.market === marketFilter
@@ -161,21 +205,79 @@ export function Dashboard() {
       <main className="flex-1 min-h-0 grid grid-cols-12 gap-2 p-2">
         {/* Left: Multi-Market Watchlist */}
         <section className="col-span-3 flex flex-col min-h-0 bg-slate-900/70 border border-slate-800/80 rounded-lg overflow-hidden">
-          <div className="flex items-center gap-1 p-1.5 border-b border-slate-800/80 overflow-x-auto">
-            {MARKET_TABS.map((t) => (
-              <button
-                key={t.key}
-                onClick={() => setMarketFilter(t.key)}
-                className={`px-2 py-1 rounded text-[11px] whitespace-nowrap transition ${
-                  marketFilter === t.key
-                    ? "bg-sky-500/20 text-sky-300 font-medium"
-                    : "text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                {t.label}
-              </button>
-            ))}
+          <div className="flex items-center justify-between gap-1 p-1.5 border-b border-slate-800/80">
+            <div className="flex items-center gap-1 overflow-x-auto">
+              {MARKET_TABS.map((t) => (
+                <button
+                  key={t.key}
+                  onClick={() => setMarketFilter(t.key)}
+                  className={`px-2 py-1 rounded text-[11px] whitespace-nowrap transition ${
+                    marketFilter === t.key
+                      ? "bg-sky-500/20 text-sky-300 font-medium"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+            <button
+              onClick={() => setShowAddForm((v) => !v)}
+              className={`shrink-0 flex items-center gap-0.5 px-2 py-1 rounded text-[11px] border transition ${
+                showAddForm
+                  ? "bg-sky-500/25 border-sky-400 text-sky-200"
+                  : "bg-slate-800 hover:bg-slate-700 border-slate-700 text-sky-300"
+              }`}
+              title="添加自选标的"
+            >
+              <Plus className="w-3 h-3" /> 自选
+            </button>
           </div>
+
+          {showAddForm && (
+            <form
+              onSubmit={handleAddWatchlist}
+              className="p-2.5 border-b border-slate-800 bg-slate-950/80 space-y-2 text-xs"
+            >
+              <div className="grid grid-cols-2 gap-1.5">
+                <select
+                  value={newMarket}
+                  onChange={(e) => setNewMarket(e.target.value as typeof newMarket)}
+                  className="px-2 py-1 rounded bg-slate-900 border border-slate-700 text-slate-200 text-[11px]"
+                >
+                  <option value="CN_STOCK">A股 (CN)</option>
+                  <option value="US_STOCK">美股 (US)</option>
+                  <option value="HK_STOCK">港股 (HK)</option>
+                  <option value="CRYPTO">加密货币</option>
+                  <option value="FUTURES">期货</option>
+                </select>
+                <input
+                  type="text"
+                  value={newCode}
+                  onChange={(e) => setNewCode(e.target.value)}
+                  placeholder={MARKET_DEFAULTS[newMarket].placeholder}
+                  className="px-2 py-1 rounded bg-slate-900 border border-slate-700 text-slate-100 placeholder:text-slate-500 font-mono text-[11px]"
+                  required
+                />
+              </div>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={newName}
+                  onChange={(e) => setNewName(e.target.value)}
+                  placeholder="简称（可选，如 中国平安）"
+                  className="flex-1 px-2 py-1 rounded bg-slate-900 border border-slate-700 text-slate-100 placeholder:text-slate-500 text-[11px]"
+                />
+                <button
+                  type="submit"
+                  disabled={adding}
+                  className="px-2.5 py-1 rounded bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-[11px] disabled:opacity-50"
+                >
+                  {adding ? "添加中" : "添加"}
+                </button>
+              </div>
+            </form>
+          )}
 
           <div className="flex-1 overflow-y-auto divide-y divide-slate-800/60">
             {entries.map((entry) => {
@@ -186,10 +288,10 @@ export function Dashboard() {
               const isSelected = selectedSymbol === profile.symbol;
 
               return (
-                <button
+                <div
                   key={profile.symbol}
                   onClick={() => setSelectedSymbol(profile.symbol)}
-                  className={`w-full text-left px-3 py-2.5 flex items-center justify-between transition ${
+                  className={`group w-full text-left px-3 py-2.5 flex items-center justify-between cursor-pointer transition ${
                     isSelected ? "bg-sky-500/15 border-l-2 border-sky-400" : "hover:bg-slate-800/50"
                   }`}
                 >
@@ -209,26 +311,38 @@ export function Dashboard() {
                     </div>
                   </div>
 
-                  <div className="text-right font-mono">
-                    <div className={`text-xs font-semibold ${pct >= 0 ? colors.upText : colors.downText}`}>
-                      {price > 0 ? price.toFixed(2) : "--"}
+                  <div className="flex items-center gap-2">
+                    <div className="text-right font-mono">
+                      <div className={`text-xs font-semibold ${pct >= 0 ? colors.upText : colors.downText}`}>
+                        {price > 0 ? price.toFixed(2) : "--"}
+                      </div>
+                      <div className="flex items-center justify-end gap-1.5 mt-0.5">
+                        <span
+                          className={`text-[10px] px-1 rounded ${
+                            pct >= 0 ? `${colors.upBg} ${colors.upText}` : `${colors.downBg} ${colors.downText}`
+                          }`}
+                        >
+                          {pct >= 0 ? "+" : ""}
+                          {pct.toFixed(2)}%
+                        </span>
+                        <span
+                          className={`w-2 h-2 rounded-full ${obi >= 0.25 ? colors.upBar : obi <= -0.25 ? colors.downBar : "bg-slate-600"}`}
+                          title={`盘口 OBI: ${(obi * 100).toFixed(0)}%`}
+                        />
+                      </div>
                     </div>
-                    <div className="flex items-center justify-end gap-1.5 mt-0.5">
-                      <span
-                        className={`text-[10px] px-1 rounded ${
-                          pct >= 0 ? `${colors.upBg} ${colors.upText}` : `${colors.downBg} ${colors.downText}`
-                        }`}
-                      >
-                        {pct >= 0 ? "+" : ""}
-                        {pct.toFixed(2)}%
-                      </span>
-                      <span
-                        className={`w-2 h-2 rounded-full ${obi >= 0.25 ? colors.upBar : obi <= -0.25 ? colors.downBar : "bg-slate-600"}`}
-                        title={`盘口 OBI: ${(obi * 100).toFixed(0)}%`}
-                      />
-                    </div>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        removeWatchlistItem(profile.symbol);
+                      }}
+                      className="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-rose-500/20 text-slate-500 hover:text-rose-400 transition"
+                      title="移除自选"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
                   </div>
-                </button>
+                </div>
               );
             })}
           </div>
