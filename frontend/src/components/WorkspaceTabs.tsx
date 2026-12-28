@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
-import { Bell, Flame, Plus, Send, Settings2, ShieldAlert, Sliders, Sparkles, Trash2 } from "lucide-react";
+import { Bell, Compass, Flame, Plus, Send, Settings2, ShieldAlert, Sliders, Sparkles, Trash2 } from "lucide-react";
 import { getUpDownColors, useTapeStore } from "../store/useTapeStore";
 import type { AlertTier, NotifierConfig } from "../types";
 import { LhbPanel } from "./LhbPanel";
+import { PatternRadarPanel } from "./PatternRadarPanel";
 
 export function WorkspaceTabs() {
   const {
@@ -23,7 +24,7 @@ export function WorkspaceTabs() {
   } = useTapeStore();
 
   const colors = getUpDownColors(colorScheme);
-  const [tab, setTab] = useState<"ALERTS" | "LHB" | "PORTFOLIO" | "RULES" | "NOTIFIERS">("ALERTS");
+  const [tab, setTab] = useState<"ALERTS" | "PATTERNS" | "LHB" | "PORTFOLIO" | "RULES" | "NOTIFIERS">("ALERTS");
   const [tierFilter, setTierFilter] = useState<"ALL" | "P0" | "P1" | "P2">("ALL");
 
   // Add Position form state
@@ -137,6 +138,14 @@ export function WorkspaceTabs() {
             <Bell className="w-3.5 h-3.5" /> 异动归因 ({alerts.length})
           </button>
           <button
+            onClick={() => setTab("PATTERNS")}
+            className={`flex items-center gap-1 px-2 py-1 rounded whitespace-nowrap transition ${
+              tab === "PATTERNS" ? "bg-emerald-500/20 text-emerald-300 font-medium" : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <Compass className="w-3.5 h-3.5" /> 图形信号
+          </button>
+          <button
             onClick={() => setTab("LHB")}
             className={`flex items-center gap-1 px-2 py-1 rounded whitespace-nowrap transition ${
               tab === "LHB" ? "bg-amber-500/20 text-amber-300 font-medium" : "text-slate-400 hover:text-slate-200"
@@ -198,6 +207,7 @@ export function WorkspaceTabs() {
 
       {/* Tab Body */}
       <div className="flex-1 overflow-y-auto p-2 space-y-2 text-xs">
+        {tab === "PATTERNS" && <PatternRadarPanel />}
         {tab === "LHB" && <LhbPanel />}
         {tab === "ALERTS" && (
           filteredAlerts.length === 0 ? (

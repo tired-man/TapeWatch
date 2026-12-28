@@ -55,8 +55,12 @@ export function KlineChart({ symbol }: Props) {
   const [showMA, setShowMA] = useState(true);
   const [showBOLL, setShowBOLL] = useState(false);
   const [showVWAP, setShowVWAP] = useState(false);
+  const [showPatterns, setShowPatterns] = useState(true);
   const [subInd, setSubInd] = useState<SubIndicator>("MACD");
   const [bars, setBars] = useState<UnifiedKline[]>([]);
+  const [patterns, setPatterns] = useState<
+    { open_time: number; name_cn: string; direction: "BULLISH" | "BEARISH" | "NEUTRAL"; tier: string }[]
+  >([]);
 
   const colorScheme = useTapeStore((s) => s.colorScheme);
   const entry = useTapeStore((s) => s.watchlist[symbol]);
@@ -182,23 +186,33 @@ export function KlineChart({ symbol }: Props) {
     };
   }, [colors.upHex, colors.downHex]);
 
-  // Fetch klines when symbol or interval changes
+  // Fetch klines + technical patterns when symbol or interval changes
   useEffect(() => {
     let active = true;
     let fitted = false;
     const load = async () => {
       try {
-        const res = await fetch(`/api/klines/${encodeURIComponent(symbol)}?interval=${interval}&limit=120`);
-        if (!res.ok || !active) return;
-        const data: UnifiedKline[] = await res.json();
+        const [resK, resP] = await Promise.all([
+          fetch(`/api/klines/${encodeURIComponent(symbol)}?interval=${interval}&limit=120`),
+          fetch(`/api/patterns/${encodeURIComponent(symbol)}?interval=${interval}&lookback=50`),
+        ]);
         if (!active) return;
-        setBars(data);
-        if (!fitted && data.length > 0) {
-          setTimeout(() => {
-            mainChartRef.current?.timeScale().fitContent();
-            subChartRef.current?.timeScale().fitContent();
-          }, 30);
-          fitted = true;
+        if (resK.ok) {
+          const data: UnifiedKline[] = await resK.json();
+          if (active) {
+            setBars(data);
+            if (!fitted && data.length > 0) {
+              setTimeout(() => {
+                mainChartRef.current?.timeScale().fitContent();
+                subChartRef.current?.timeScale().fitContent();
+              }, 30);
+              fitted = true;
+            }
+          }
+        }
+        if (resP.ok) {
+          const pData = await resP.json();
+          if (active) setPatterns(pData);
         }
       } catch {
         // Ignore fetch errors
@@ -287,26 +301,45 @@ export function KlineChart({ symbol }: Props) {
     }
   }, [bars, showMA, showBOLL, showVWAP, subInd, colors.upHex, colors.downHex]);
 
-  // Overlay signal markers on intraday bars
+  // Overlay technical pattern markers + intraday alert markers
   useEffect(() => {
     if (!candleRef.current) return;
-    if (["1d", "1w", "1M", "1Y"].includes(interval)) {
-      candleRef.current.setMarkers([]);
-      return;
+    const markers: SeriesMarker<Time>[] = [];
+    const barTimes = new Set(bars.map((b) => b.open_time));
+
+    if (showPatterns) {
+      for (const p of patterns.slice(0, 14)) {
+        if (!barTimes.has(p.open_time)) continue;
+        const isBull = p.direction === "BULLISH";
+        markers.push({
+          time: p.open_time as Time,
+          position: isBull ? "belowBar" : "aboveBar",
+          color: isBull ? colors.upHex : colors.downHex,
+          shape: isBull ? "arrowUp" : "arrowDown",
+          text: p.name_cn,
+        });
+      }
     }
-    const symAlerts = alerts.filter((a) => a.symbol === symbol).slice(0, 12);
-    const bucketSec = interval === "1m" ? 60 : interval === "5m" ? 300 : interval === "15m" ? 900 : 3600;
-    const markers: SeriesMarker<Time>[] = symAlerts
-      .map((a) => ({
-        time: (Math.floor(a.timestamp / bucketSec) * bucketSec) as Time,
-        position: (a.direction === "BEARISH" ? "aboveBar" : "belowBar") as "aboveBar" | "belowBar",
-        color: a.tier === "P0" ? "#f43f5e" : "#38bdf8",
-        shape: (a.direction === "BEARISH" ? "arrowDown" : "arrowUp") as "arrowDown" | "arrowUp",
-        text: `${a.tier} ${a.rule_type}`,
-      }))
-      .sort((a, b) => Number(a.time) - Number(b.time));
+
+    if (!["1d", "1w", "1M", "1Y"].includes(interval)) {
+      const symAlerts = alerts.filter((a) => a.symbol === symbol).slice(0, 8);
+      const bucketSec = interval === "1m" ? 60 : interval === "5m" ? 300 : interval === "15m" ? 900 : 3600;
+      for (const a of symAlerts) {
+        const t = Math.floor(a.timestamp / bucketSec) * bucketSec;
+        if (!barTimes.has(t)) continue;
+        markers.push({
+          time: t as Time,
+          position: a.direction === "BEARISH" ? "aboveBar" : "belowBar",
+          color: a.tier === "P0" ? "#f43f5e" : "#38bdf8",
+          shape: a.direction === "BEARISH" ? "arrowDown" : "arrowUp",
+          text: `${a.tier} ${a.rule_type}`,
+        });
+      }
+    }
+
+    markers.sort((a, b) => Number(a.time) - Number(b.time));
     candleRef.current.setMarkers(markers);
-  }, [alerts, symbol, interval]);
+  }, [alerts, patterns, bars, showPatterns, symbol, interval, colors.upHex, colors.downHex]);
 
   // Latest indicator legend values
   const lastMa5 = calcSMA(bars, 5).at(-1)?.value;
@@ -365,6 +398,14 @@ export function KlineChart({ symbol }: Props) {
             }`}
           >
             VWAP
+          </button>
+          <button
+            onClick={() => setShowPatterns((v) => !v)}
+            className={`px-1.5 py-0.5 rounded border whitespace-nowrap ${
+              showPatterns ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-300" : "border-slate-800 text-slate-500"
+            }`}
+          >
+            形态标注{patterns.length > 0 ? `(${patterns.length})` : ""}
           </button>
 
           {showMA && (

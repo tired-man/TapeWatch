@@ -36,6 +36,7 @@ from backend.core.models import (
 )
 from backend.core.sessions import TradingSessionManager
 from backend.engines.ai_attribution import AIAttributionEngine
+from backend.engines.pattern_engine import PatternDetector
 from backend.engines.portfolio_risk import PortfolioRiskEngine
 from backend.engines.tape_engine import TapeEngine
 from backend.engines.technical_engine import TechnicalEngine
@@ -193,12 +194,48 @@ class TapeWatchRuntime:
     async def _handle_alert(self, _topic: str, alert: AlertEvent) -> None:
         await self.ws_manager.broadcast({"type": "alert", "data": alert.model_dump()})
 
+    async def _pattern_scan_loop(self) -> None:
+        """Periodically scans all watchlist symbols on 15m and 1d bars and emits alerts for fresh patterns."""
+        emitted: set[tuple[str, str, int, str]] = set()
+        await asyncio.sleep(5.0)
+        while True:
+            try:
+                if self.live_adapter:
+                    for sym, prof in list(self.profiles_map.items()):
+                        for iv in ("15m", "1d"):
+                            bars = await self.live_adapter.fetch_historical_klines(sym, interval=iv, limit=80)
+                            if len(bars) < 10:
+                                continue
+                            latest_bar_time = bars[-1].open_time
+                            prev_bar_time = bars[-2].open_time
+                            sigs = PatternDetector.scan(sym, prof.market, iv, bars, lookback=3)
+                            for s in sigs:
+                                if s.open_time not in (latest_bar_time, prev_bar_time):
+                                    continue
+                                key = (sym, iv, s.open_time, s.pattern_code)
+                                if key in emitted:
+                                    continue
+                                emitted.add(key)
+                                self.bus.publish_nowait("alert_raw", PatternDetector.to_alert_event(s))
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.debug("Pattern scan loop error: %s", exc)
+            await asyncio.sleep(60.0)
+
     def start(self) -> None:
         self.bus.start()
         for adapter in self.adapters:
             adapter.start()
+        self._pattern_task = asyncio.create_task(self._pattern_scan_loop(), name="pattern-scanner")
 
     async def stop(self) -> None:
+        if getattr(self, "_pattern_task", None) and not self._pattern_task.done():
+            self._pattern_task.cancel()
+            try:
+                await self._pattern_task
+            except asyncio.CancelledError:
+                pass
         for adapter in self.adapters:
             await adapter.stop()
         await self.bus.stop()
@@ -335,6 +372,39 @@ async def get_lhb(limit: int = 40, symbol: str | None = None) -> list[dict[str, 
 @app.get("/api/lhb/seats")
 async def get_lhb_seats(code: str, trade_date: str) -> dict[str, Any]:
     return await lhb_service.get_lhb_seats(code=code, trade_date=trade_date)
+
+
+@app.get("/api/patterns/scan/all")
+async def scan_all_patterns(interval: str = "1d") -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    if not runtime.live_adapter:
+        return results
+    profiles = list(runtime.profiles_map.values())
+    bars_list = await asyncio.gather(
+        *(runtime.live_adapter.fetch_historical_klines(p.symbol, interval=interval, limit=100) for p in profiles),
+        return_exceptions=True,
+    )
+    for prof, bars in zip(profiles, bars_list):
+        if isinstance(bars, Exception) or not bars:
+            continue
+        sigs = PatternDetector.scan(prof.symbol, prof.market, interval, bars, lookback=12)
+        for s in sigs[:3]:
+            results.append({**s.model_dump(), "name": prof.name})
+    results.sort(key=lambda x: (x["open_time"], x["confidence"]), reverse=True)
+    return results
+
+
+@app.get("/api/patterns/{symbol:path}")
+async def get_symbol_patterns(symbol: str, interval: str = "1d", lookback: int = 40) -> list[dict[str, Any]]:
+    prof = runtime.profiles_map.get(symbol)
+    market = prof.market if prof else MarketType.CN_STOCK
+    bars = []
+    if runtime.live_adapter:
+        bars = await runtime.live_adapter.fetch_historical_klines(symbol, interval=interval, limit=120)
+    if not bars:
+        bars = runtime.tech_engine.get_klines(symbol, interval=interval, limit=120)
+    sigs = PatternDetector.scan(symbol, market, interval, bars, lookback=lookback)
+    return [s.model_dump() for s in sigs]
 
 
 @app.get("/api/news")
